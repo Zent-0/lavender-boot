@@ -29,6 +29,8 @@ extern void host_wr32(u64 addr, u32 v);
 #define SET_ELR(v) do { } while (0)
 #define TEST_BRK() do { exc_seen = 1; } while (0)
 #define WFI() do {} while (0)
+#define WFE() do {} while (0)
+#define SEV() do {} while (0)
 #define DSB() do {} while (0)
 #define ISB() do {} while (0)
 extern void host_pump_irq(void);
@@ -50,6 +52,8 @@ extern u64 host_gicsr(const char *n);
 #define SET_ELR(v) __asm__ volatile("msr elr_el1, %0" :: "r"((u64)(v)))
 #define TEST_BRK() __asm__ volatile("brk #0")
 #define WFI() __asm__ volatile("wfi")
+#define WFE() __asm__ volatile("wfe")
+#define SEV() __asm__ volatile("dsb sy\n\tsev" ::: "memory")
 #define DSB() __asm__ volatile("dsb sy" ::: "memory")
 #define ISB() __asm__ volatile("isb" ::: "memory")
 #define IRQ_ON()  __asm__ volatile("msr daifclr, #2" ::: "memory")
@@ -315,6 +319,8 @@ static u32 dma_area[2048] __attribute__((aligned(4096)));
 struct smp_shared {
     volatile u32 state[8], ticks[8], other[8], pend[8], tctl[8], grp[8], en[8], cur[8], used[8];
     volatile u64 mpidr[8], midr[8], mmfr0[8], rd[8], exc_esr[8], exc_elr[8], exc_far[8];
+    volatile u64 go[8];            /* mailbox: parked core jumps to this function when non-zero */
+    volatile u32 gold_ok[8];       /* 1 = gold task passed, 2 = failed */
 };
 #define SHARED ((struct smp_shared *)(DMA_PTR + 0x1000))
 static u32 cpu_id_of(u64 mp) { return (u32)(((mp & 0xff) + 4 * ((mp >> 8) & 0xff)) & 7); }
@@ -603,7 +609,28 @@ static void cpu_body(u32 id, u64 mp, int secondary) {
 }
 #if RISKY == 5
 static u8 cpu_stack[8][8192] __attribute__((aligned(16)));
-void secondary_main(void) { u64 mp = SYSREG(mpidr_el1); cpu_body(cpu_id_of(mp), mp, 1); for (;;) WFI(); }
+static u8 gold_mt[65536];
+/* runs on a gold (A73-class) core with the 16K-granule MMU: this is the environment XNU will get */
+static void gold_task(void) {
+    u32 id = cpu_id_of(SYSREG(mpidr_el1)), bad = 0;
+    u64 tcr = SYSREG(tcr_el1), f = SYSREG(cntfrq_el0);
+    u32 tg0 = (u32)((tcr >> 14) & 3), t0sz = (u32)(tcr & 0x3f);
+    u64 a = cnt();
+    for (u32 p = 0; p < 4; p++) { for (u32 i = 0; i < sizeof gold_mt; i++) gold_mt[i] = (u8)(i * 11 + p); for (u32 i = 0; i < sizeof gold_mt; i++) if (gold_mt[i] != (u8)(i * 11 + p)) bad++; }
+    u64 b = cnt();
+    kprintf("GOLD c%u EL%llu TG0 %u T0SZ %u mem %llu us bad %u\n", id, SYSREG(currentel) >> 2, tg0, t0sz, (b - a) * 1000000ULL / f, bad);
+    SHARED->gold_ok[id] = (tg0 == 2 && t0sz == 28 && bad == 0) ? 1 : 2;
+    DSB();
+}
+void secondary_main(void) {
+    u64 mp = SYSREG(mpidr_el1); u32 id = cpu_id_of(mp);
+    cpu_body(id, mp, 1);
+    for (;;) {
+        u64 g = SHARED->go[id];
+        if (g) { SHARED->go[id] = 0; DSB(); ((void (*)(void))(uintptr_t)g)(); }
+        WFE();
+    }
+}
 #endif
 #ifdef HOST_TEST
 u64 host_iar;
@@ -656,7 +683,7 @@ static void stage_main(const u8 *dtb) {
         cpu_body(0, SYSREG(mpidr_el1), 0);
         u32 st = SHARED->state[0];
         stage("GICR", (st & 4) != 0); stage("GICC", (st & 8) != 0); stage("IRQ", (st & 16) != 0);
-        kprintf("c0 mmfr0 %llx tgran16 %u\n", SHARED->mmfr0[0], (u32)((SHARED->mmfr0[0] >> 20) & 0xf));
+        kprintf("c0 tg16 %u\n", (u32)((SHARED->mmfr0[0] >> 20) & 0xf));
         kprintf("timer INTIDs %u %u %u %u (DT %d)\n", timer_intid[0], timer_intid[1], timer_intid[2], timer_intid[3], have_timer_dt);
         kprintf("  used %u ticks %u other %u ctl %x\n", SHARED->used[0], SHARED->ticks[0], SHARED->other[0], SHARED->tctl[0]);
         kprintf("  pend %08x grp %08x en %08x\n", SHARED->pend[0], SHARED->grp[0], SHARED->en[0]);
@@ -675,12 +702,23 @@ static void stage_main(const u8 *dtb) {
         }
         for (u32 i = 1; i < ncpu && i < 8; i++) {
             u32 s2 = SHARED->state[cpu_id_of(cpu_reg[i])];
-            kprintf("c%u on%d mp%llx m%llx s%x t%u\n", i, (int)cr[i], SHARED->mpidr[i], SHARED->midr[i], s2, SHARED->ticks[i]);
-            kprintf("   mmfr0 %llx tgran16 %u\n", SHARED->mmfr0[cpu_id_of(cpu_reg[i])], (u32)((SHARED->mmfr0[cpu_id_of(cpu_reg[i])] >> 20) & 0xf));
+            kprintf("c%u on%d mp%llx m%llx s%x t%u g%u\n", i, (int)cr[i], SHARED->mpidr[i], SHARED->midr[i], s2, SHARED->ticks[i], (u32)((SHARED->mmfr0[cpu_id_of(cpu_reg[i])] >> 20) & 0xf));
             if (SHARED->exc_esr[i]) kprintf("  EXC esr %llx elr %llx far %llx\n", SHARED->exc_esr[i], SHARED->exc_elr[i], SHARED->exc_far[i]);
             if (s2 & 16) up++;
         }
         stage("SMP", ncpu > 1 && up == ncpu - 1);
+#ifndef HOST_TEST
+        {   /* hand a task to the first gold core (16K granule): it must run on its own tables */
+            u32 gid = 0xff;
+            for (u32 i = 1; i < ncpu && i < 8; i++) if (((SHARED->mmfr0[cpu_id_of(cpu_reg[i])] >> 20) & 0xf) == 1) { gid = cpu_id_of(cpu_reg[i]); break; }
+            if (gid != 0xff) {
+                SHARED->gold_ok[gid] = 0; SHARED->go[gid] = (u64)(uintptr_t)gold_task; DSB(); SEV();
+                u64 g0 = cnt(); while (!SHARED->gold_ok[gid] && (cnt() - g0) < f2 * 3) { }
+                if (!SHARED->gold_ok[gid] && SHARED->exc_esr[gid]) kprintf("  GOLD EXC esr %llx elr %llx far %llx\n", SHARED->exc_esr[gid], SHARED->exc_elr[gid], SHARED->exc_far[gid]);
+                stage("GOLD", SHARED->gold_ok[gid] == 1);
+            } else stage("GOLD", 0);
+        }
+#endif
     }
 #endif
     summary();
