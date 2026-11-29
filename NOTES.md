@@ -58,7 +58,9 @@ It also builds on a PC with `-DHOST_TEST` (fake sysregs) for logic tests.
 | r8 IRQ | GICD/GICR/GICC OK, **IRQ FAIL, SMP FAIL** (timer INTID assumed wrong) |
 | r9 IRQ | timer INTIDs read from DT, **IRQ OK (5 ticks), SMP OK, all 7 secondary cores alive** (state `s1f`) |
 | r10 IRQ | per-core ID_AA64MMFR0 printed: **cores 0-3 `0x1122` (TGran16 = 0), cores 4-7 `0x101122` (TGran16 = 1)**. The gold (A73-class) cores support the 16K granule, like ios-topaz |
-| r11 IRQ | gold cores enable their MMU with 16K-granule tables (T0SZ 28, TG0 16K, 32 MiB L2 blocks); every secondary also does a private 4 KB RAM fill+check. Expected states: silver `s5f`, gold `s7f` (0x20 = 16K tables in use, 0x40 = RAM check passed). Result: pending |
+| r11 IRQ | gold cores enable their MMU with 16K-granule tables (T0SZ 28, TG0 16K, 32 MiB L2 blocks); every secondary also does a private 4 KB RAM fill+check. Expected states: silver `s5f`, gold `s7f` (0x20 = 16K tables in use, 0x40 = RAM check passed). **Result (photo, build tag r12, mirrored front-camera shot): silver `s5f`, gold `s7f`, all 7 cores 5 ticks, SMP OK. 16K-granule MMU + IRQ + RAM check work on the gold cores.** |
+| r14 (photo 28 Nov, clear) | **GOLD OK**: `GOLD c4 EL1 TG0 2 T0SZ 28 mem 2622 us bad 0`. Core 0 handed a task to gold core 4 via mailbox, core 4 ran on 16K tables, printed from its own environment, RAM check passed (note: 4x64KB took 2622 us on core 4 vs 1333 us on core 0, probably low gold-cluster clock) |
+| (was) next | gold handoff: secondaries park on a mailbox (WFE loop); core 0 sends core 4 (gold) a task that reports CurrentEL, TCR (TG0 must be 2, T0SZ 28), runs a 4x64 KB RAM check on the 16K tables and prints from that core. New screen items: line `GOLD c4 EL1 TG0 2 T0SZ 28 ...` and stage `GOLD OK`. Per-core lines are now one line: `cN onX mp.. m.. sNN tN gN` (gN = TGran16) |
 
 Per-core state bits in `SHARED->state`: 1 started, 2 MMU on, 4 redistributor init, 8 CPU interface,
 0x10 timer IRQ received, 0x20 (r11+) running on 16K-granule tables, 0x40 (r11+) private RAM check passed.
@@ -75,11 +77,18 @@ value (0 = success), not an "online" flag.
 
 ## Next steps (in order)
 1. DONE (r10): gold cores 4-7 report TGran16 = 1.
-2. r11 (now): 16K-granule MMU + IRQ + RAM check on gold cores. If a gold core stays at state `1` it hung while switching granule: re-check TCR/TTBR (36-bit VA, start level 2, 16 KB aligned table).
-3. Park cores 0-3 (PSCI CPU_OFF or WFI) and run the whole stack from a single gold core (core 4) as the boot CPU for XNU.
+2. DONE (r11): 16K-granule MMU + IRQ + RAM check on gold cores.
+2b. DONE (r14): gold handoff test (core 0 sends a task to core 4 via mailbox, core 4 prints from its own 16K environment). If `GOLD` fails/hangs the log shows the exception (esr/elr/far).
+3. NOW: fork `dipa-studio/ios-sweet` (public) and adapt its shim/XNU patches/mkadt to SDM660 (cores 4-7 only, eMMC instead of UFS, our measured addresses). Core 0 must hand off to core 4 and park. Loader bring-up is considered DONE.
+3b. (old text) Park cores 0-3 (PSCI CPU_OFF or WFI) and run the whole stack from a single gold core (core 4) as the boot CPU for XNU.
 4. Read `ios-sweet`/`ios-topaz` NOTES.md fully; list which XNU patches are SoC-independent (Apple sysreg handling, AIC -> GICv3, timer, PMGR stubs, ADT format) and which are SoC-specific.
 5. Framebuffer (splash region `0x9D400000`) for visible output from XNU; UART as a backup log.
 6. Build XNU through GitHub Actions on a macOS runner (phone-only workflow), pack payload, boot to first XNU log line.
+
+## CI / fork status (29 Nov 2026)
+- Fork: Zent-0/ios-sweet (MIT, from dipa-studio/ios-sweet). GitHub retired `macos-14` on 2 Nov 2026; workflow `.github/workflows/xnu.yml` changed to `runs-on: macos-15`. Run #3 (push) built successfully in 8m24s, so the XNU pipeline works in this account.
+- Known risk: upstream SWEET kernel is compiled with `-march=armv8.2-a+crypto` (patch 0004). Gold cores are Kryo 260 Gold (A73-class, ARMv8.0?). LSE atomics/PAN/etc. would fault. The loader (r15) prints ISAR0/PFR0/MMFR1/MMFR2 from gold core 4 so the compiler flags can be chosen from data (expected change: `-march=armv8-a+crypto`).
+- Lavender changes needed vs sweet: mkadt.py (GICR 0x17b00000, FB 0x9d400000 1080x2340 stride 4320, RAM high bank 0x100000000 size 0x7e4c0000, 4 CPU nodes reg 0x100-0x103, no UFS node), shim console.h FB constants, shim loader: start XNU on gold core 4 via PSCI CPU_ON (context id = boot_args pa) and park core 0, later eMMC driver instead of UFS (patches 0028/0030/0034/0069).
 
 ## Corrections to earlier assumptions
 - Timer INTID is 19 (DT), not 30.

@@ -619,6 +619,8 @@ static void gold_task(void) {
     for (u32 p = 0; p < 4; p++) { for (u32 i = 0; i < sizeof gold_mt; i++) gold_mt[i] = (u8)(i * 11 + p); for (u32 i = 0; i < sizeof gold_mt; i++) if (gold_mt[i] != (u8)(i * 11 + p)) bad++; }
     u64 b = cnt();
     kprintf("GOLD c%u EL%llu TG0 %u T0SZ %u mem %llu us bad %u\n", id, SYSREG(currentel) >> 2, tg0, t0sz, (b - a) * 1000000ULL / f, bad);
+    kprintf("GOLD ISAR0 %llx PFR0 %llx\n", SYSREG(id_aa64isar0_el1), SYSREG(id_aa64pfr0_el1));
+    kprintf("GOLD MMFR1 %llx MMFR2 %llx\n", SYSREG(id_aa64mmfr1_el1), SYSREG(id_aa64mmfr2_el1));
     SHARED->gold_ok[id] = (tg0 == 2 && t0sz == 28 && bad == 0) ? 1 : 2;
     DSB();
 }
